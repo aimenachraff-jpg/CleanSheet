@@ -55,6 +55,42 @@ class TestDecodeText(unittest.TestCase):
 
 
 class TestCsvEncodingEndToEnd(unittest.TestCase):
+    def test_csv_encoding_and_review_notes_are_saved(self):
+        # Only fictional bytes. The single-byte 0xC0 has different Latin and Arabic readings.
+        arabic = "الاسم,الكمية,السعر\nشمس,3,1200 دج\n"
+        cases = (
+            (arabic.encode("utf-8-sig"), "شمس", "utf-8-sig", False, False),
+            (arabic.encode("windows-1256"), "شمس", "windows-1256", True, False),
+            (b"Item,Quantity\nDemo\xc0,2\n", "DemoÀ", "windows-1252", True, False),
+            ("Item,Quantity\nDemo\ufffd,2\n".encode("utf-8"), "Demo\ufffd", "utf-8", False, True),
+        )
+        for raw, expected, encoding, assumed, replacement in cases:
+            with self.subTest(encoding=encoding), tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                src = d / "orders.csv"
+                src.write_bytes(raw)
+                result = cs.run(src, out_dir=d / "out")
+                self.assertEqual(result["info"]["encoding"], encoding)
+                report = result["report"].read_text(encoding="utf-8")
+                self.assertIn(f"- Source encoding: {encoding}", report)
+
+                wb = __import__("openpyxl").load_workbook(result["xlsx"], read_only=True)
+                try:
+                    self.assertEqual(wb["Clean"]["A2"].value, expected)
+                    summary = list(wb["Summary"].values)
+                finally:
+                    wb.close()
+                self.assertIn(("Source encoding", encoding), summary)
+                warnings = result["info"]["warnings"]
+                self.assertEqual(any(f"Assumed {encoding}" in note for note in warnings), assumed)
+                self.assertEqual(any("U+FFFD" in note for note in warnings), replacement)
+                self.assertEqual([note for key, note in summary if key == "Note"], warnings)
+                self.assertEqual(
+                    [line[len("- NOTE: "):] for line in report.splitlines() if line.startswith("- NOTE: ")],
+                    warnings,
+                )
+                self.assertEqual(src.read_bytes(), raw)
+
     def test_windows_1256_arabic_csv_cleans(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d); src = d / "ventes.csv"

@@ -329,26 +329,28 @@ def list_sheets(path):
     return []
 
 def decode_text(raw):
-    """Decode raw file bytes to text, trying UTF-8 family first, then Arabic
-    single-byte codecs (windows-1256 / ISO-8859-6) when the decoded text is
-    Arabic script, falling back to Windows-1252. Never silently mojibakes
-    Arabic CSV files exported from Windows."""
+    """Decode raw file bytes using the CSV reader's fallback order."""
+    return _decode_text_with_encoding(raw)[0]
+
+def _decode_text_with_encoding(raw):
+    """Return decoded text, the selected codec, and whether it was assumed."""
     if not isinstance(raw, (bytes, bytearray)):
         raise ValueError("decode_text expects bytes")
-    # UTF-8 with BOM
+    # utf-8-sig also accepts UTF-8 without a BOM.
     try:
-        return raw.decode("utf-8-sig")
+        encoding = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8"
+        return raw.decode("utf-8-sig"), encoding, False
     except UnicodeDecodeError:
         pass
     # Plain UTF-8 (covers UTF-8 Arabic, French, English...)
     try:
-        return raw.decode("utf-8")
+        return raw.decode("utf-8"), "utf-8", False
     except UnicodeDecodeError:
         pass
     # UTF-16 with BOM (Windows Notepad-style exports)
     if raw[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
         try:
-            return raw.decode("utf-16")
+            return raw.decode("utf-16"), "utf-16", False
         except UnicodeDecodeError:
             pass
     # Single-byte codecs decode any byte sequence, so prefer an Arabic codec
@@ -359,13 +361,15 @@ def decode_text(raw):
         except UnicodeDecodeError:
             continue
         if _looks_arabic(s):
-            return s
-    # Last resort: Windows-1252 maps every byte, so it never raises here.
-    return raw.decode("cp1252")
+            return s, codec, True
+    # Last resort: preserve the Windows-1252 fallback.
+    return raw.decode("cp1252"), "windows-1252", True
 
 
 def _read_grid(path, sheet):
     p = Path(path); hint = None; sname = None; merges = []; fmiss = 0
+    encoding = None
+    warnings = []
     if p.suffix.lower() in (".xlsx", ".xlsm"):
         wb = openpyxl.load_workbook(p, data_only=True)
         if sheet and sheet not in wb.sheetnames: raise SystemExit(f"Sheet '{sheet}' not found. Sheets: {wb.sheetnames}")
@@ -384,8 +388,17 @@ def _read_grid(path, sheet):
                     if isinstance(cf.value, str) and cf.value.startswith("=") and cv.value is None: fmiss += 1
         except Exception: pass
     elif p.suffix.lower() in (".csv", ".tsv", ".txt"):
-        raw = p.read_bytes()
-        text = decode_text(raw)
+        text, encoding, assumed = _decode_text_with_encoding(p.read_bytes())
+        if assumed:
+            warnings.append(
+                f"Assumed {encoding} from a single-byte fallback. Verify the decoded text against the original export."
+            )
+        replacements = text.count("\ufffd")
+        if replacements:
+            warnings.append(
+                f"Source text contains {replacements} Unicode replacement character(s) (U+FFFD). "
+                "Check the original export."
+            )
         if p.suffix.lower() == ".tsv":
             dialect = csv.excel_tab
         else:
@@ -395,7 +408,7 @@ def _read_grid(path, sheet):
                 dialect = csv.excel  # tiny/unusual file: fall back to comma instead of crashing
         grid = [list(r) for r in csv.reader(text.splitlines(), dialect)]
     else: raise SystemExit("Unsupported input type (use .xlsx or .csv)")
-    return grid, hint, sname, merges, fmiss
+    return grid, hint, sname, merges, fmiss, encoding, warnings
 
 def _is_texty(c):
     if isinstance(c, (datetime, date)): return False
@@ -425,7 +438,7 @@ def _is_total_row(vals):
 
 def read_table_info(path, sheet=None, header_row=None, levels=None, skip_totals=True):
     """Find the table. header_row = the LOWEST header row (the one with the sub-headings). levels=None detects group rows above it."""
-    grid, hint, sname, merges, fmiss = _read_grid(path, sheet)
+    grid, hint, sname, merges, fmiss, encoding, warnings = _read_grid(path, sheet)
     if not any(norm_text(c) != "" for r in grid for c in r): raise SystemExit("The file/sheet is empty")
     lo = hi = r_hi = None; how = "manual" if header_row else "auto"
     if header_row is None:
@@ -477,11 +490,10 @@ def read_table_info(path, sheet=None, header_row=None, levels=None, skip_totals=
     top = group_rows[0] if group_rows else header_row
     note = (f"sheet '{sname}', " if sname else "") + (f"header at row {header_row}" if not group_rows else f"header at rows {top}-{header_row} ({len(group_rows) + 1} levels)") \
         + f" ({how}), columns {get_column_letter(keep[0] + 1)}-{get_column_letter(keep[-1] + 1)}"
-    warnings = []
     if fmiss: warnings.append(f"{fmiss} formula cell(s) have no saved result and read as empty: open the file in Excel, save it, then try again")
     if skipped: warnings.append(f"{len(skipped)} total row(s) skipped, not cleaned (see sheet 'Skipped rows'): source row(s) " + ", ".join(str(k['src']) for k in skipped[:8]))
     return {"headers": headers, "detect_names": dnames, "rows": rows, "skipped": skipped, "blanks": blanks, "header_row": header_row,
-            "levels": len(group_rows) + 1, "sheet": sname, "note": note, "how": how, "warnings": warnings}
+            "levels": len(group_rows) + 1, "sheet": sname, "note": note, "how": how, "encoding": encoding, "warnings": warnings}
 
 def read_table(path, sheet=None, header_row=None):
     i = read_table_info(path, sheet, header_row); return i["headers"], i["rows"], i["blanks"]
@@ -552,11 +564,15 @@ def totals(headers, cfg, cells, keep):
 FILL_V = PatternFill("solid", fgColor="FFF2A8"); FILL_F = PatternFill("solid", fgColor="F8B88B")
 HDR = PatternFill("solid", fgColor="1F3A5F")
 
-def write_workbook(path, headers, rows, cfg, cells, keep, removed, log, blanks, src_name, table_note="", skipped=None, warnings=None):
+def write_workbook(path, headers, rows, cfg, cells, keep, removed, log, blanks, src_name,
+                   table_note="", skipped=None, warnings=None, source_encoding=None):
     wb = openpyxl.Workbook(); tot = totals(headers, cfg, cells, keep)
     c = Counter(l["status"] for l in log); review = [l for l in log if l["status"] != "auto-fixed"]
     ws = wb.active; ws.title = "Summary"
-    lines = [("Cleaning summary", ""), ("Source file", src_name), ("Table found", table_note), ("Rows read", len(rows) + 0), ("Blank rows skipped", blanks),
+    lines = [("Cleaning summary", ""), ("Source file", src_name)]
+    if source_encoding:
+        lines.append(("Source encoding", source_encoding))
+    lines += [("Table found", table_note), ("Rows read", len(rows) + 0), ("Blank rows skipped", blanks),
              ("Exact duplicate rows removed", len(removed)), ("Rows in cleaned output", len(keep)),
              ("Cells auto-fixed", c["auto-fixed"] - len(removed)), ("Cells to VERIFY (assumption made)", c["VERIFY"]),
              ("Cells UNRESOLVED (original kept)", c["UNRESOLVED"]), ("Cells MISSING", c["MISSING"]), ("", ""),
@@ -601,9 +617,13 @@ def write_workbook(path, headers, rows, cfg, cells, keep, removed, log, blanks, 
     wb.save(path)
     return lines
 
-def report_md(src_name, headers, cfg, rows, keep, removed, log, blanks, cells, table_note="", warnings=None):
+def report_md(src_name, headers, cfg, rows, keep, removed, log, blanks, cells,
+              table_note="", warnings=None, source_encoding=None):
     c = Counter(l["status"] for l in log); fixed = c["auto-fixed"] - len(removed)
-    L = [f"# Cleaning report - {src_name}", "", f"- Table found: {table_note}",
+    L = [f"# Cleaning report - {src_name}", ""]
+    if source_encoding:
+        L.append(f"- Source encoding: {source_encoding}")
+    L += [f"- Table found: {table_note}",
          f"- Rows read: {len(rows)} | exact duplicates removed: {len(removed)} | rows in cleaned file: {len(keep)}",
          f"- Auto-fixed cells: {fixed} | to VERIFY: {c['VERIFY']} | UNRESOLVED: {c['UNRESOLVED']} | MISSING: {c['MISSING']}", "",
          *[f"- NOTE: {w_}" for w_ in (warnings or [])], "", "## What was changed automatically", ""]
@@ -640,8 +660,18 @@ def run(path, cfg_path=None, out_dir=None, sheet=None, header_row=None, also_csv
     if target.resolve() == src.resolve(): raise SystemExit("Refusing to overwrite the input file")
     if target.exists() and not force:
         raise SystemExit(f"Refusing to overwrite existing output: {target}. Choose another --out-dir or pass --force.")
-    write_workbook(target, headers, rows, cfg, cells, keep, removed, log, blanks, src.name, info["note"], info["skipped"], info["warnings"])
-    rep = out / f"{src.stem}_report.md"; rep.write_text(report_md(src.name, headers, cfg, rows, keep, removed, log, blanks, cells, info["note"], info["warnings"]), encoding="utf-8")
+    write_workbook(
+        target, headers, rows, cfg, cells, keep, removed, log, blanks, src.name,
+        info["note"], info["skipped"], info["warnings"], source_encoding=info["encoding"],
+    )
+    rep = out / f"{src.stem}_report.md"
+    rep.write_text(
+        report_md(
+            src.name, headers, cfg, rows, keep, removed, log, blanks, cells,
+            info["note"], info["warnings"], source_encoding=info["encoding"],
+        ),
+        encoding="utf-8",
+    )
     if also_csv:
         with open(out / f"{src.stem}_cleaned.csv", "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f); w.writerow(headers)
