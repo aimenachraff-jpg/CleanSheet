@@ -159,6 +159,8 @@ print(result["log"])    # every change, before/after/status/note
 
 `run()` returns a dict with `xlsx`, `report`, `rows_in`, `rows_out`, `removed`, `log`, `cells`, `keep`, `headers`, `cfg`, and `info`. The original input file is never modified.
 
+For CSV, TSV and text input, the workbook Summary and Markdown report record the source encoding. They flag single-byte assumptions and any Unicode replacement characters already present in the decoded text.
+
 Lower-level: `clean_table(headers, rows, cfg)` cleans an already-parsed table and returns the same result shape, useful if you want to pre-process rows yourself.
 
 The CLI entry point is `clean_sheet.main(argv=None)`; the GUI entry point is `clean_sheet_gui.main()`.
@@ -285,7 +287,7 @@ python test_gui_thread.py
 python test_reliability.py
 ```
 
-88 tests across 9 files cover the cleaning rules, table and header detection, GUI logic, locale packs, CSV encoding edge cases, GUI locale/threading, and reliability (original-file-untouched, reproducibility, large files, batch, dry-run, audit log, dedup keys). All run in CI on every push.
+89 tests across 9 files cover the cleaning rules, table and header detection, GUI logic, locale packs, CSV encoding edge cases, GUI locale/threading, and reliability (original-file-untouched, reproducibility, large files, batch, dry-run, audit log, dedup keys). All run in CI on every push.
 
 ---
 
